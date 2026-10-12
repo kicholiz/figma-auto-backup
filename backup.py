@@ -1,5 +1,4 @@
 import os
-import datetime
 import requests
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -103,77 +102,105 @@ def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_
     
     print(f"   Successfully uploaded: {filename}")
 
-def get_team_projects(team_id):
-    url = f"https://api.figma.com/v1/teams/{team_id}/projects"
+def figma_get(url):
+    """GET a Figma API URL; raise with response body on HTTP errors."""
     headers = {"X-Figma-Token": FIGMA_TOKEN}
     response = requests.get(url, headers=headers)
-    response.raise_for_status()
-    return response.json().get("projects", [])
+    if not response.ok:
+        detail = response.text.strip() or response.reason
+        raise requests.HTTPError(
+            f"{response.status_code} Client Error: {detail} for url: {url}",
+            response=response,
+        )
+    return response.json()
 
-def get_project_files(project_id):
-    url = f"https://api.figma.com/v1/projects/{project_id}/files"
-    headers = {"X-Figma-Token": FIGMA_TOKEN}
-    response = requests.get(url, headers=headers)
-    response.raise_for_status()
-    return response.json().get("files", [])
+def get_team_folders(team_id):
+    # v1 /projects requires deprecated projects:read; new PATs use folders:read + v2
+    return figma_get(f"https://api.figma.com/v2/teams/{team_id}/folders").get("folders", [])
+
+def get_folder_subfolders(folder_id):
+    return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/folders").get("folders", [])
+
+def get_folder_files(folder_id):
+    return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/files").get("files", [])
 
 def download_figma_file(file_key):
     url = f"https://api.figma.com/v1/files/{file_key}"
     headers = {"X-Figma-Token": FIGMA_TOKEN}
     response = requests.get(url, headers=headers)
-    response.raise_for_status()
+    if not response.ok:
+        detail = response.text.strip() or response.reason
+        raise requests.HTTPError(
+            f"{response.status_code} Client Error: {detail} for url: {url}",
+            response=response,
+        )
     return response.content
 
+def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts):
+    """Backup files in a Figma folder (and nested subfolders) to Drive."""
+    folder_id = folder["id"]
+    folder_name = folder["name"].replace("/", "_")
+    current_path = path_parts + [folder_name]
+    print(f"-> Processing Folder: {'/'.join(current_path)}")
+
+    gdrive_folder_id = get_or_create_gdrive_folder(service, folder_name, parent_gdrive_id)
+
+    try:
+        files = get_folder_files(folder_id)
+    except Exception as e:
+        print(f"   Error fetching files for folder {folder_name}: {e}")
+        files = []
+
+    for file in files:
+        file_key = file.get("key") or file.get("id")
+        original_name = file["name"].replace("/", "_")
+        base_filename = f"{original_name}.fig"
+
+        try:
+            print(f"   Downloading file: {original_name}...")
+            file_content = download_figma_file(file_key)
+            print(f"   Backing up to folder {'/'.join(current_path)}...")
+            upload_to_gdrive(
+                service=service,
+                filename=base_filename,
+                content=file_content,
+                target_folder_id=gdrive_folder_id,
+                archive_root_id=archive_root_id,
+                path_parts=current_path,
+            )
+        except Exception as e:
+            print(f"   Failed to back up {original_name}: {e}")
+
+    try:
+        subfolders = get_folder_subfolders(folder_id)
+    except Exception as e:
+        print(f"   Error fetching subfolders for {folder_name}: {e}")
+        return
+
+    for subfolder in subfolders:
+        backup_folder(service, subfolder, gdrive_folder_id, archive_root_id, current_path)
+
 def main():
+    if not FIGMA_TOKEN:
+        raise SystemExit("Missing required secret: FIGMA_TOKEN")
+    if not FIGMA_TEAM_IDS:
+        raise SystemExit("Missing required secret: FIGMA_TEAM_IDS")
+
     service = get_gdrive_service()
-    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
-    
+
     backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
-    
+
     for team_id in FIGMA_TEAM_IDS:
         print(f"Scanning Team ID: {team_id}...")
         try:
-            projects = get_team_projects(team_id)
+            folders = get_team_folders(team_id)
         except Exception as e:
-            print(f"Error fetching projects for team {team_id}: {e}")
+            print(f"Error fetching folders for team {team_id}: {e}")
             continue
-            
-        for project in projects:
-            project_id = project["id"]
-            project_name = project["name"].replace("/", "_")
-            print(f"-> Processing Project: {project_name}")
-            
-            project_folder_id = get_or_create_gdrive_folder(service, project_name, backup_root_id)
-            
-            try:
-                files = get_project_files(project_id)
-            except Exception as e:
-                print(f"   Error fetching files for project {project_name}: {e}")
-                continue
-                
-            for file in files:
-                file_key = file["key"]
-                original_name = file["name"].replace("/", "_")
-                
-                base_filename = f"{original_name}.fig"
-                backup_filename = f"{original_name}_backup_{timestamp}.fig"
-                
-                try:
-                    print(f"   Downloading file: {original_name}...")
-                    file_content = download_figma_file(file_key)
-                    
-                    print(f"   Backing up to folder '{project_name}'...")
-                    upload_to_gdrive(
-                        service=service,
-                        filename=base_filename,
-                        content=file_content,
-                        target_folder_id=project_folder_id,
-                        archive_root_id=archive_root_id,
-                        path_parts=[project_name]
-                    )
-                except Exception as e:
-                    print(f"   Failed to back up {original_name}: {e}")
+
+        for folder in folders:
+            backup_folder(service, folder, backup_root_id, archive_root_id, [])
 
 if __name__ == "__main__":
     main()
