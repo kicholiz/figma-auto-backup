@@ -1,7 +1,9 @@
 import io
 import json
 import os
+import re
 import time
+from datetime import datetime, timezone
 
 import requests
 from google.oauth2.credentials import Credentials
@@ -114,6 +116,12 @@ def get_or_create_gdrive_folder(service, folder_name, parent_id):
     ).execute()
     return folder.get("id")
 
+DATE_PREFIX_RE = re.compile(r"^\d{2}-\d{2}-\d{4}_")
+
+def strip_date_prefix(filename):
+    """Remove leading dd-mm-yyyy_ so versions of the same Figma file can be matched."""
+    return DATE_PREFIX_RE.sub("", filename, count=1)
+
 def get_subpath_folder_id(service, root_folder_id, path_parts):
     """Traverse or create nested folders matching the given path parts."""
     current_parent_id = root_folder_id
@@ -122,35 +130,53 @@ def get_subpath_folder_id(service, root_folder_id, path_parts):
             current_parent_id = get_or_create_gdrive_folder(service, part, current_parent_id)
     return current_parent_id
 
+def list_files_in_folder(service, folder_id):
+    """List non-folder files directly inside a Drive folder (paginated)."""
+    files = []
+    page_token = None
+    query = (
+        f"'{folder_id}' in parents and trashed = false "
+        f"and mimeType != 'application/vnd.google-apps.folder'"
+    )
+    while True:
+        response = service.files().list(
+            q=query,
+            spaces="drive",
+            fields="nextPageToken, files(id, name, parents)",
+            pageToken=page_token,
+            pageSize=1000,
+            **DRIVE_LIST_FLAGS,
+        ).execute()
+        files.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+    return files
+
 def handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts):
-    """Check if a file with the exact name already exists. If so, move it to the matching _Archive folder structure."""
-    query = f"name = '{filename}' and '{target_folder_id}' in parents and trashed = false"
-    response = service.files().list(
-        q=query,
-        spaces="drive",
-        fields="files(id, name, parents)",
-        **DRIVE_LIST_FLAGS,
-    ).execute()
-    existing_files = response.get("files", [])
+    """Move older versions of the same file into _Archive, preserving folder structure."""
+    logical_name = strip_date_prefix(filename)
+    older_files = [
+        f for f in list_files_in_folder(service, target_folder_id)
+        if strip_date_prefix(f["name"]) == logical_name
+    ]
+    if not older_files:
+        return
 
-    if existing_files:
-        archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
-
-        for old_file in existing_files:
-            file_id = old_file["id"]
-            previous_parents = ",".join(old_file.get("parents", []))
-            print(f"   Existing file found for {filename}. Moving older version to _Archive...")
-
-            service.files().update(
-                fileId=file_id,
-                addParents=archive_target_folder_id,
-                removeParents=previous_parents,
-                fields="id, parents",
-                **DRIVE_FLAGS,
-            ).execute()
+    archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
+    for old_file in older_files:
+        previous_parents = ",".join(old_file.get("parents", []))
+        print(f"   Archiving older version: {old_file['name']}")
+        service.files().update(
+            fileId=old_file["id"],
+            addParents=archive_target_folder_id,
+            removeParents=previous_parents,
+            fields="id, parents",
+            **DRIVE_FLAGS,
+        ).execute()
 
 def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_id, path_parts):
-    """Upload new backup file to the target Google Drive folder, handling archiving of older versions."""
+    """Archive older versions, then upload the new dated backup file."""
     handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts)
 
     file_metadata = {
@@ -222,15 +248,18 @@ def iter_folder_file_entries(files):
             if branch_key:
                 yield branch_key, name, branch.get("name") or "unnamed"
 
-def backup_filename(name, editor_type=None, branch_name=None):
+# Only Design / FigJam have reliable REST content export; skip everything else.
+SUPPORTED_EXTENSIONS = {
+    "figma": "fig",
+    "figjam": "jam",
+}
+
+def backup_filename(name, editor_type, branch_name=None):
     safe_name = name.replace("/", "_")
     if branch_name:
         safe_name = f"{safe_name} (branch {branch_name.replace('/', '_')})"
-    # Content export is JSON; suffix reflects Figma product when known.
-    suffix = {"figma": "fig.json", "figjam": "jam.json"}.get(
-        (editor_type or "").lower(), "json"
-    )
-    return f"{safe_name}.{suffix}"
+    date_stamp = datetime.now(timezone.utc).strftime("%d-%m-%Y")
+    return f"{date_stamp}_{safe_name}.{SUPPORTED_EXTENSIONS[editor_type]}"
 
 def _merge_node_maps(target, source):
     if source:
@@ -324,7 +353,7 @@ def download_figma_file(file_key):
     )
 
 def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive_root_id, path_parts, branch_name=None):
-    """Download file content and upload to Drive. Skip if content export is unsupported."""
+    """Download Design/FigJam content and upload to Drive. Skip unsupported types."""
     label = display_name if not branch_name else f"{display_name} (branch {branch_name})"
     print(f"   Downloading file: {label}...")
 
@@ -335,9 +364,13 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
         return
 
     try:
-        editor_type = json.loads(file_content.decode("utf-8")).get("editorType")
+        editor_type = (json.loads(file_content.decode("utf-8")).get("editorType") or "").lower()
     except (UnicodeDecodeError, json.JSONDecodeError):
-        editor_type = None
+        editor_type = ""
+
+    if editor_type not in SUPPORTED_EXTENSIONS:
+        print(f"   Skipping {label}: unsupported type {editor_type or 'unknown'}")
+        return
 
     filename = backup_filename(display_name, editor_type, branch_name)
     print(f"   Backing up as {filename} -> {'/'.join(path_parts)}...")
