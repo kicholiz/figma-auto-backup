@@ -250,9 +250,13 @@ def main():
         raise SystemExit("Missing required secret: FIGMA_TEAM_IDS")
 
     service = get_gdrive_service()
-    verify_gdrive_folder(service, BASE_GDRIVE_FOLDER_ID)
+    target_meta = verify_gdrive_folder(service, BASE_GDRIVE_FOLDER_ID)
 
-    backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
+    # If GDRIVE_FOLDER_ID already points at "Figma Backup", use it directly.
+    if target_meta.get("name") == "Figma Backup":
+        backup_root_id = BASE_GDRIVE_FOLDER_ID
+    else:
+        backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
 
     for team_id in FIGMA_TEAM_IDS:
