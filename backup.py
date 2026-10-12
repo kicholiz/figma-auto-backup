@@ -6,14 +6,14 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 import io
 
-# Environment Variables
-FIGMA_TOKEN = os.environ["FIGMA_TOKEN"]
-FIGMA_TEAM_IDS = [team_id.strip() for team_id in os.environ["FIGMA_TEAM_IDS"].split(",") if team_id.strip()]
-BASE_GDRIVE_FOLDER_ID = os.environ["GDRIVE_FOLDER_ID"]
+# Environment Variables (with .strip() to remove accidental newlines or spaces from GitHub Secrets)
+FIGMA_TOKEN = os.environ.get("FIGMA_TOKEN", "").strip()
+FIGMA_TEAM_IDS = [team_id.strip() for team_id in os.environ.get("FIGMA_TEAM_IDS", "").split(",") if team_id.strip()]
+BASE_GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
 
-CLIENT_ID = os.environ["GDRIVE_CLIENT_ID"]
-CLIENT_SECRET = os.environ["GDRIVE_CLIENT_SECRET"]
-REFRESH_TOKEN = os.environ["GDRIVE_REFRESH_TOKEN"]
+CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
+REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
 def get_gdrive_service():
     creds = Credentials(
@@ -57,7 +57,6 @@ def handle_existing_file_archiving(service, target_folder_id, filename, archive_
     existing_files = response.get('files', [])
     
     if existing_files:
-        # Build the mirrored archive subpath: _Archive / Project / Subfolder
         archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
         
         for old_file in existing_files:
@@ -115,10 +114,7 @@ def main():
     service = get_gdrive_service()
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S")
     
-    # 1. Ensure main parent folder 'Figma Backup' exists
     backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
-    
-    # 2. Ensure '_Archive' folder exists inside 'Figma Backup'
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
     
     for team_id in FIGMA_TEAM_IDS:
@@ -134,7 +130,6 @@ def main():
             project_name = project["name"].replace("/", "_")
             print(f"-> Processing Project: {project_name}")
             
-            # Create Project folder inside 'Figma Backup'
             project_folder_id = get_or_create_gdrive_folder(service, project_name, backup_root_id)
             
             try:
@@ -147,9 +142,7 @@ def main():
                 file_key = file["key"]
                 original_name = file["name"].replace("/", "_")
                 
-                # Base filename without timestamp to check for older active backups to archive
                 base_filename = f"{original_name}.fig"
-                # Timestamped filename for the new version
                 backup_filename = f"{original_name}_backup_{timestamp}.fig"
                 
                 try:
