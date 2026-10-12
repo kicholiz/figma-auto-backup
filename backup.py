@@ -14,6 +14,16 @@ CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
+# Shared Drives / shared folders need these flags on every files.* call.
+DRIVE_FLAGS = {
+    "supportsAllDrives": True,
+}
+DRIVE_LIST_FLAGS = {
+    **DRIVE_FLAGS,
+    "includeItemsFromAllDrives": True,
+    "corpora": "allDrives",
+}
+
 def get_gdrive_service():
     missing = [
         name for name, value in [
@@ -38,22 +48,68 @@ def get_gdrive_service():
     )
     return build("drive", "v3", credentials=creds)
 
+def verify_gdrive_folder(service, folder_id):
+    """Confirm the configured folder ID is reachable (incl. Shared Drives)."""
+    if not folder_id:
+        raise SystemExit("Missing required secret: GDRIVE_FOLDER_ID")
+
+    try:
+        meta = service.files().get(
+            fileId=folder_id,
+            fields="id, name, mimeType, driveId, capabilities",
+            **DRIVE_FLAGS,
+        ).execute()
+    except Exception as e:
+        raise SystemExit(
+            f"Cannot access GDRIVE_FOLDER_ID={folder_id!r}. "
+            f"Use the folder ID from the shared folder URL (not your My Drive root). "
+            f"OAuth scope should be https://www.googleapis.com/auth/drive. "
+            f"API error: {e}"
+        )
+
+    if meta.get("mimeType") != "application/vnd.google-apps.folder":
+        raise SystemExit(
+            f"GDRIVE_FOLDER_ID={folder_id!r} is not a folder (mimeType={meta.get('mimeType')})."
+        )
+
+    caps = meta.get("capabilities") or {}
+    location = f"Shared Drive ({meta['driveId']})" if meta.get("driveId") else "My Drive / shared-with-me"
+    print(f"Google Drive target: '{meta.get('name')}' [{location}]")
+    if caps.get("canAddChildren") is False:
+        raise SystemExit(
+            f"Authenticated account cannot add files to '{meta.get('name')}'. "
+            "Ask for Editor (or Content manager) access on that shared folder."
+        )
+    return meta
+
 def get_or_create_gdrive_folder(service, folder_name, parent_id):
     """Search for an existing folder by name under a parent ID, or create it if missing."""
-    query = f"name = '{folder_name}' and mimeType = 'application/vnd.google-apps.folder' and '{parent_id}' in parents and trashed = false"
-    response = service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
-    files = response.get('files', [])
-    
+    query = (
+        f"name = '{folder_name}' and mimeType = 'application/vnd.google-apps.folder' "
+        f"and '{parent_id}' in parents and trashed = false"
+    )
+    response = service.files().list(
+        q=query,
+        spaces="drive",
+        fields="files(id, name)",
+        **DRIVE_LIST_FLAGS,
+    ).execute()
+    files = response.get("files", [])
+
     if files:
-        return files[0]['id']
-    else:
-        folder_metadata = {
-            'name': folder_name,
-            'mimeType': 'application/vnd.google-apps.folder',
-            'parents': [parent_id]
-        }
-        folder = service.files().create(body=folder_metadata, fields='id').execute()
-        return folder.get('id')
+        return files[0]["id"]
+
+    folder_metadata = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = service.files().create(
+        body=folder_metadata,
+        fields="id",
+        **DRIVE_FLAGS,
+    ).execute()
+    return folder.get("id")
 
 def get_subpath_folder_id(service, root_folder_id, path_parts):
     """Traverse or create nested folders matching the given path parts."""
@@ -66,40 +122,47 @@ def get_subpath_folder_id(service, root_folder_id, path_parts):
 def handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts):
     """Check if a file with the exact name already exists. If so, move it to the matching _Archive folder structure."""
     query = f"name = '{filename}' and '{target_folder_id}' in parents and trashed = false"
-    response = service.files().list(q=query, spaces='drive', fields='files(id, name, parents)').execute()
-    existing_files = response.get('files', [])
-    
+    response = service.files().list(
+        q=query,
+        spaces="drive",
+        fields="files(id, name, parents)",
+        **DRIVE_LIST_FLAGS,
+    ).execute()
+    existing_files = response.get("files", [])
+
     if existing_files:
         archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
-        
+
         for old_file in existing_files:
-            file_id = old_file['id']
-            previous_parents = ",".join(old_file.get('parents', []))
+            file_id = old_file["id"]
+            previous_parents = ",".join(old_file.get("parents", []))
             print(f"   Existing file found for {filename}. Moving older version to _Archive...")
-            
+
             service.files().update(
                 fileId=file_id,
                 addParents=archive_target_folder_id,
                 removeParents=previous_parents,
-                fields='id, parents'
+                fields="id, parents",
+                **DRIVE_FLAGS,
             ).execute()
 
 def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_id, path_parts):
     """Upload new backup file to the target Google Drive folder, handling archiving of older versions."""
     handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts)
-    
+
     file_metadata = {
         "name": filename,
-        "parents": [target_folder_id]
+        "parents": [target_folder_id],
     }
-    
+
     media = MediaIoBaseUpload(io.BytesIO(content), mimetype="application/json")
-    uploaded_file = service.files().create(
+    service.files().create(
         body=file_metadata,
         media_body=media,
-        fields="id"
+        fields="id",
+        **DRIVE_FLAGS,
     ).execute()
-    
+
     print(f"   Successfully uploaded: {filename}")
 
 def figma_get(url):
@@ -187,6 +250,7 @@ def main():
         raise SystemExit("Missing required secret: FIGMA_TEAM_IDS")
 
     service = get_gdrive_service()
+    verify_gdrive_folder(service, BASE_GDRIVE_FOLDER_ID)
 
     backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
