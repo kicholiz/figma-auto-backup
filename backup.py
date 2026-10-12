@@ -1,9 +1,12 @@
+import io
+import json
 import os
+import time
+
 import requests
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
-import io
 
 # Environment Variables (with .strip() to remove accidental newlines or spaces from GitHub Secrets)
 FIGMA_TOKEN = os.environ.get("FIGMA_TOKEN", "").strip()
@@ -165,14 +168,31 @@ def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_
 
     print(f"   Successfully uploaded: {filename}")
 
-def figma_get(url):
-    """GET a Figma API URL; raise with response body on HTTP errors."""
+def _figma_response_detail(response):
+    return response.text.strip() or response.reason
+
+def _is_request_too_large(response):
+    if response.status_code != 400:
+        return False
+    return "too large" in response.text.lower()
+
+def figma_request(url, params=None):
+    """GET a Figma API URL with basic 429 retry. Returns the Response."""
     headers = {"X-Figma-Token": FIGMA_TOKEN}
-    response = requests.get(url, headers=headers)
+    for attempt in range(5):
+        response = requests.get(url, headers=headers, params=params, timeout=120)
+        if response.status_code != 429:
+            return response
+        retry_after = int(response.headers.get("Retry-After", "10"))
+        time.sleep(min(retry_after, 60) + attempt)
+    return response
+
+def figma_get(url, params=None):
+    """GET a Figma API URL; raise with response body on HTTP errors."""
+    response = figma_request(url, params=params)
     if not response.ok:
-        detail = response.text.strip() or response.reason
         raise requests.HTTPError(
-            f"{response.status_code} Client Error: {detail} for url: {url}",
+            f"{response.status_code} Client Error: {_figma_response_detail(response)} for url: {url}",
             response=response,
         )
     return response.json()
@@ -185,19 +205,150 @@ def get_folder_subfolders(folder_id):
     return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/folders").get("folders", [])
 
 def get_folder_files(folder_id):
-    return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/files").get("files", [])
+    return figma_get(
+        f"https://api.figma.com/v2/folders/{folder_id}/files",
+        params={"branch_data": "true"},
+    ).get("files", [])
+
+def iter_folder_file_entries(files):
+    """Yield (file_key, display_name, branch_name) for each main file and branch."""
+    for file in files:
+        name = file["name"]
+        key = file.get("key") or file.get("id")
+        if key:
+            yield key, name, None
+        for branch in file.get("branches") or []:
+            branch_key = branch.get("key")
+            if branch_key:
+                yield branch_key, name, branch.get("name") or "unnamed"
+
+def backup_filename(name, editor_type=None, branch_name=None):
+    safe_name = name.replace("/", "_")
+    if branch_name:
+        safe_name = f"{safe_name} (branch {branch_name.replace('/', '_')})"
+    # Content export is JSON; suffix reflects Figma product when known.
+    suffix = {"figma": "fig.json", "figjam": "jam.json"}.get(
+        (editor_type or "").lower(), "json"
+    )
+    return f"{safe_name}.{suffix}"
+
+def _merge_node_maps(target, source):
+    if source:
+        target.update(source)
+
+def _fetch_node_payload(file_key, node_id, depth=None):
+    """Fetch one node via /nodes. Returns (payload_or_none, too_large)."""
+    params = {"ids": node_id}
+    if depth is not None:
+        params["depth"] = depth
+    response = figma_request(f"https://api.figma.com/v1/files/{file_key}/nodes", params=params)
+    if response.ok:
+        nodes = response.json().get("nodes") or {}
+        payload = nodes.get(node_id)
+        if payload is None:
+            raise RuntimeError(f"Node {node_id} missing from /nodes response")
+        return payload, False
+    if _is_request_too_large(response):
+        return None, True
+    raise requests.HTTPError(
+        f"{response.status_code} Client Error: {_figma_response_detail(response)} "
+        f"for url: {response.url}",
+        response=response,
+    )
+
+def _expand_node(file_key, node_id):
+    """Return full /nodes payload; if too large, fetch depth=1 and recurse children."""
+    payload, too_large = _fetch_node_payload(file_key, node_id)
+    if not too_large:
+        return payload
+
+    shallow, shallow_too_large = _fetch_node_payload(file_key, node_id, depth=1)
+    if shallow_too_large:
+        raise RuntimeError(f"Node {node_id} is too large even at depth=1")
+
+    document = shallow.get("document") or {}
+    expanded_children = []
+    for child in document.get("children") or []:
+        child_id = child.get("id")
+        if not child_id:
+            expanded_children.append(child)
+            continue
+        print(f"      Chunking node {child.get('name', child_id)}...")
+        child_payload = _expand_node(file_key, child_id)
+        expanded_children.append(child_payload.get("document") or child)
+        _merge_node_maps(shallow.setdefault("components", {}), child_payload.get("components"))
+        _merge_node_maps(shallow.setdefault("componentSets", {}), child_payload.get("componentSets"))
+        _merge_node_maps(shallow.setdefault("styles", {}), child_payload.get("styles"))
+
+    document["children"] = expanded_children
+    shallow["document"] = document
+    return shallow
+
+def download_figma_file_chunked(file_key):
+    """Rebuild a large file JSON by fetching pages/nodes in chunks."""
+    print("   File too large for a single request; downloading in chunks...")
+    shallow = figma_get(f"https://api.figma.com/v1/files/{file_key}", params={"depth": 1})
+    document = shallow.get("document") or {}
+    components = dict(shallow.get("components") or {})
+    component_sets = dict(shallow.get("componentSets") or {})
+    styles = dict(shallow.get("styles") or {})
+    expanded_pages = []
+
+    for page in document.get("children") or []:
+        page_id = page.get("id")
+        print(f"   Fetching page: {page.get('name', page_id)}...")
+        page_payload = _expand_node(file_key, page_id)
+        expanded_pages.append(page_payload.get("document") or page)
+        _merge_node_maps(components, page_payload.get("components"))
+        _merge_node_maps(component_sets, page_payload.get("componentSets"))
+        _merge_node_maps(styles, page_payload.get("styles"))
+
+    document["children"] = expanded_pages
+    shallow["document"] = document
+    shallow["components"] = components
+    shallow["componentSets"] = component_sets
+    shallow["styles"] = styles
+    return json.dumps(shallow).encode("utf-8")
 
 def download_figma_file(file_key):
+    """Download file JSON; chunk when Figma rejects an oversized single response."""
     url = f"https://api.figma.com/v1/files/{file_key}"
-    headers = {"X-Figma-Token": FIGMA_TOKEN}
-    response = requests.get(url, headers=headers)
-    if not response.ok:
-        detail = response.text.strip() or response.reason
-        raise requests.HTTPError(
-            f"{response.status_code} Client Error: {detail} for url: {url}",
-            response=response,
-        )
-    return response.content
+    response = figma_request(url)
+    if response.ok:
+        return response.content
+    if _is_request_too_large(response):
+        return download_figma_file_chunked(file_key)
+    raise requests.HTTPError(
+        f"{response.status_code} Client Error: {_figma_response_detail(response)} for url: {url}",
+        response=response,
+    )
+
+def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive_root_id, path_parts, branch_name=None):
+    """Download file content and upload to Drive. Skip if content export is unsupported."""
+    label = display_name if not branch_name else f"{display_name} (branch {branch_name})"
+    print(f"   Downloading file: {label}...")
+
+    try:
+        file_content = download_figma_file(file_key)
+    except Exception as e:
+        print(f"   Skipping {label}: {e}")
+        return
+
+    try:
+        editor_type = json.loads(file_content.decode("utf-8")).get("editorType")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        editor_type = None
+
+    filename = backup_filename(display_name, editor_type, branch_name)
+    print(f"   Backing up as {filename} -> {'/'.join(path_parts)}...")
+    upload_to_gdrive(
+        service=service,
+        filename=filename,
+        content=file_content,
+        target_folder_id=gdrive_folder_id,
+        archive_root_id=archive_root_id,
+        path_parts=path_parts,
+    )
 
 def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts):
     """Backup files in a Figma folder (and nested subfolders) to Drive."""
@@ -214,25 +365,20 @@ def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts
         print(f"   Error fetching files for folder {folder_name}: {e}")
         files = []
 
-    for file in files:
-        file_key = file.get("key") or file.get("id")
-        original_name = file["name"].replace("/", "_")
-        base_filename = f"{original_name}.fig"
-
+    for file_key, name, branch_name in iter_folder_file_entries(files):
         try:
-            print(f"   Downloading file: {original_name}...")
-            file_content = download_figma_file(file_key)
-            print(f"   Backing up to folder {'/'.join(current_path)}...")
-            upload_to_gdrive(
+            backup_figma_file(
                 service=service,
-                filename=base_filename,
-                content=file_content,
-                target_folder_id=gdrive_folder_id,
+                file_key=file_key,
+                display_name=name,
+                gdrive_folder_id=gdrive_folder_id,
                 archive_root_id=archive_root_id,
                 path_parts=current_path,
+                branch_name=branch_name,
             )
         except Exception as e:
-            print(f"   Failed to back up {original_name}: {e}")
+            label = name if not branch_name else f"{name} (branch {branch_name})"
+            print(f"   Failed to back up {label}: {e}")
 
     try:
         subfolders = get_folder_subfolders(folder_id)
@@ -252,11 +398,11 @@ def main():
     service = get_gdrive_service()
     target_meta = verify_gdrive_folder(service, BASE_GDRIVE_FOLDER_ID)
 
-    # If GDRIVE_FOLDER_ID already points at "Figma Backup", use it directly.
-    if target_meta.get("name") == "Figma Backup":
+    # If GDRIVE_FOLDER_ID already points at "Figma Auto Backup", use it directly.
+    if target_meta.get("name") == "Figma Auto Backup":
         backup_root_id = BASE_GDRIVE_FOLDER_ID
     else:
-        backup_root_id = get_or_create_gdrive_folder(service, "Figma Backup", BASE_GDRIVE_FOLDER_ID)
+        backup_root_id = get_or_create_gdrive_folder(service, "Figma Auto Backup", BASE_GDRIVE_FOLDER_ID)
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
 
     for team_id in FIGMA_TEAM_IDS:
