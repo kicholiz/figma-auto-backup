@@ -16,6 +16,20 @@ CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
 def get_gdrive_service():
+    missing = [
+        name for name, value in [
+            ("GDRIVE_CLIENT_ID", CLIENT_ID),
+            ("GDRIVE_CLIENT_SECRET", CLIENT_SECRET),
+            ("GDRIVE_REFRESH_TOKEN", REFRESH_TOKEN),
+        ]
+        if not value
+    ]
+    if missing:
+        raise SystemExit(
+            f"Missing required Google Drive secrets: {', '.join(missing)}. "
+            "Set them as GitHub Actions secrets (or local env vars)."
+        )
+
     creds = Credentials(
         None,
         refresh_token=REFRESH_TOKEN,
