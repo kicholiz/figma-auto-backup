@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 from google.oauth2.credentials import Credentials
@@ -230,22 +230,49 @@ def get_team_folders(team_id):
 def get_folder_subfolders(folder_id):
     return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/folders").get("folders", [])
 
+# Nightly window is anchored to 8:00 PM GMT+8 (matches the GitHub Actions schedule).
+TZ_GMT8 = timezone(timedelta(hours=8))
+BACKUP_HOUR_GMT8 = 20
+
 def get_folder_files(folder_id):
     return figma_get(
         f"https://api.figma.com/v2/folders/{folder_id}/files",
         params={"branch_data": "true"},
     ).get("files", [])
 
+def recent_modified_cutoff(now=None):
+    """
+    Start of the backup window: the previous 8:00 PM GMT+8.
+    At/after today's 8pm → since yesterday 8pm; before today's 8pm → since day-before's 8pm.
+    """
+    now = now or datetime.now(TZ_GMT8)
+    today_8pm = now.replace(hour=BACKUP_HOUR_GMT8, minute=0, second=0, microsecond=0)
+    last_8pm = today_8pm if now >= today_8pm else today_8pm - timedelta(days=1)
+    return last_8pm - timedelta(days=1)
+
+def is_recently_modified(item):
+    """True if Figma last_modified is on/after the previous 8:00 PM GMT+8 boundary."""
+    last_modified = item.get("last_modified")
+    if not last_modified:
+        return False
+    try:
+        modified_at = datetime.fromisoformat(last_modified.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if modified_at.tzinfo is None:
+        modified_at = modified_at.replace(tzinfo=timezone.utc)
+    return modified_at >= recent_modified_cutoff()
+
 def iter_folder_file_entries(files):
-    """Yield (file_key, display_name, branch_name) for each main file and branch."""
+    """Yield recently modified main files and branches (file_key, name, branch_name)."""
     for file in files:
         name = file["name"]
         key = file.get("key") or file.get("id")
-        if key:
+        if key and is_recently_modified(file):
             yield key, name, None
         for branch in file.get("branches") or []:
             branch_key = branch.get("key")
-            if branch_key:
+            if branch_key and is_recently_modified(branch):
                 yield branch_key, name, branch.get("name") or "unnamed"
 
 # Only Design / FigJam have reliable REST content export; skip everything else.
@@ -258,7 +285,7 @@ def backup_filename(name, editor_type, branch_name=None):
     safe_name = name.replace("/", "_")
     if branch_name:
         safe_name = f"{safe_name} (branch {branch_name.replace('/', '_')})"
-    date_stamp = datetime.now(timezone.utc).strftime("%d-%m-%Y")
+    date_stamp = datetime.now(TZ_GMT8).strftime("%d-%m-%Y")
     return f"{date_stamp}_{safe_name}.{SUPPORTED_EXTENSIONS[editor_type]}"
 
 def _merge_node_maps(target, source):
