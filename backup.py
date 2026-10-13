@@ -230,9 +230,9 @@ def get_team_folders(team_id):
 def get_folder_subfolders(folder_id):
     return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/folders").get("folders", [])
 
-# Nightly window is anchored to 8:00 PM GMT+8 (matches the GitHub Actions schedule).
+# All backup timing uses GMT+8. The workflow cron is 0 12 * * * UTC (= 20:00 GMT+8).
 TZ_GMT8 = timezone(timedelta(hours=8))
-BACKUP_HOUR_GMT8 = 20
+RECENT_HOURS = 24
 
 def get_folder_files(folder_id):
     return figma_get(
@@ -240,18 +240,16 @@ def get_folder_files(folder_id):
         params={"branch_data": "true"},
     ).get("files", [])
 
-def recent_modified_cutoff(now=None):
-    """
-    Start of the backup window: the previous 8:00 PM GMT+8.
-    At/after today's 8pm → since yesterday 8pm; before today's 8pm → since day-before's 8pm.
-    """
-    now = now or datetime.now(TZ_GMT8)
-    today_8pm = now.replace(hour=BACKUP_HOUR_GMT8, minute=0, second=0, microsecond=0)
-    last_8pm = today_8pm if now >= today_8pm else today_8pm - timedelta(days=1)
-    return last_8pm - timedelta(days=1)
+def now_gmt8():
+    return datetime.now(TZ_GMT8)
 
-def is_recently_modified(item):
-    """True if Figma last_modified is on/after the previous 8:00 PM GMT+8 boundary."""
+def recent_modified_cutoff(now=None):
+    """Files modified at/after this instant (now GMT+8 minus 24 hours) are backed up."""
+    now = now or now_gmt8()
+    return now - timedelta(hours=RECENT_HOURS)
+
+def is_recently_modified(item, cutoff=None):
+    """True if Figma last_modified is within the last 24 hours (GMT+8 clock)."""
     last_modified = item.get("last_modified")
     if not last_modified:
         return False
@@ -261,18 +259,19 @@ def is_recently_modified(item):
         return False
     if modified_at.tzinfo is None:
         modified_at = modified_at.replace(tzinfo=timezone.utc)
-    return modified_at >= recent_modified_cutoff()
+    return modified_at >= (cutoff or recent_modified_cutoff())
 
-def iter_folder_file_entries(files):
+def iter_folder_file_entries(files, cutoff=None):
     """Yield recently modified main files and branches (file_key, name, branch_name)."""
+    cutoff = cutoff or recent_modified_cutoff()
     for file in files:
         name = file["name"]
         key = file.get("key") or file.get("id")
-        if key and is_recently_modified(file):
+        if key and is_recently_modified(file, cutoff=cutoff):
             yield key, name, None
         for branch in file.get("branches") or []:
             branch_key = branch.get("key")
-            if branch_key and is_recently_modified(branch):
+            if branch_key and is_recently_modified(branch, cutoff=cutoff):
                 yield branch_key, name, branch.get("name") or "unnamed"
 
 # Only Design / FigJam have reliable REST content export; skip everything else.
@@ -285,7 +284,7 @@ def backup_filename(name, editor_type, branch_name=None):
     safe_name = name.replace("/", "_")
     if branch_name:
         safe_name = f"{safe_name} (branch {branch_name.replace('/', '_')})"
-    date_stamp = datetime.now(TZ_GMT8).strftime("%d-%m-%Y")
+    date_stamp = now_gmt8().strftime("%d-%m-%Y")
     return f"{date_stamp}_{safe_name}.{SUPPORTED_EXTENSIONS[editor_type]}"
 
 def _merge_node_maps(target, source):
@@ -410,8 +409,8 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
         path_parts=path_parts,
     )
 
-def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts):
-    """Backup files in a Figma folder (and nested subfolders) to Drive."""
+def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts, cutoff):
+    """Backup recently modified files in a Figma folder (and nested subfolders) to Drive."""
     folder_id = folder["id"]
     folder_name = folder["name"].replace("/", "_")
     current_path = path_parts + [folder_name]
@@ -425,7 +424,7 @@ def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts
         print(f"   Error fetching files for folder {folder_name}: {e}")
         files = []
 
-    for file_key, name, branch_name in iter_folder_file_entries(files):
+    for file_key, name, branch_name in iter_folder_file_entries(files, cutoff=cutoff):
         try:
             backup_figma_file(
                 service=service,
@@ -447,13 +446,20 @@ def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts
         return
 
     for subfolder in subfolders:
-        backup_folder(service, subfolder, gdrive_folder_id, archive_root_id, current_path)
+        backup_folder(service, subfolder, gdrive_folder_id, archive_root_id, current_path, cutoff)
 
 def main():
     if not FIGMA_TOKEN:
         raise SystemExit("Missing required secret: FIGMA_TOKEN")
     if not FIGMA_TEAM_IDS:
         raise SystemExit("Missing required secret: FIGMA_TEAM_IDS")
+
+    now = now_gmt8()
+    cutoff = recent_modified_cutoff(now)
+    print(
+        f"Backup time (GMT+8): {now.strftime('%d-%m-%Y %H:%M:%S')} | "
+        f"including files modified since {cutoff.strftime('%d-%m-%Y %H:%M:%S')} GMT+8"
+    )
 
     service = get_gdrive_service()
     target_meta = verify_gdrive_folder(service, BASE_GDRIVE_FOLDER_ID)
@@ -474,7 +480,7 @@ def main():
             continue
 
         for folder in folders:
-            backup_folder(service, folder, backup_root_id, archive_root_id, [])
+            backup_folder(service, folder, backup_root_id, archive_root_id, [], cutoff)
 
 if __name__ == "__main__":
     main()

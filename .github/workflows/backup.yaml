@@ -2,7 +2,7 @@ name: Figma Nightly Backup to Google Drive
 
 on:
   schedule:
-    # Runs every night at 8:00 PM GMT+8 (12:00 UTC)
+    # 20:00 GMT+8. GitHub Actions cron is UTC-only, so this is 12:00 UTC.
     - cron: '0 12 * * *'
   workflow_dispatch: # Allows you to trigger it manually from GitHub
 
