@@ -29,6 +29,10 @@ DRIVE_LIST_FLAGS = {
     "includeItemsFromAllDrives": True,
 }
 
+# All backup timing uses GMT+8. The workflow cron is 0 12 * * * UTC (= 20:00 GMT+8).
+TZ_GMT8 = timezone(timedelta(hours=8))
+RECENT_HOURS = 24
+
 def get_gdrive_service():
     missing = [
         name for name, value in [
@@ -116,7 +120,7 @@ def get_or_create_gdrive_folder(service, folder_name, parent_id):
     ).execute()
     return folder.get("id")
 
-DATE_PREFIX_RE = re.compile(r"^\d{2}-\d{2}-\d{4}_")
+DATE_PREFIX_RE = re.compile(r"^(\d{2}-\d{2}-\d{4})_")
 # Normalize legacy API dump suffixes so they still archive against .fig/.jam uploads.
 LEGACY_SUFFIX_MAP = (
     (".fig.json", ".fig"),
@@ -126,6 +130,16 @@ LEGACY_SUFFIX_MAP = (
 def strip_date_prefix(filename):
     """Remove leading dd-mm-yyyy_ so versions of the same Figma file can be matched."""
     return DATE_PREFIX_RE.sub("", filename, count=1)
+
+def parse_backup_date(filename):
+    """Return datetime for a dd-mm-yyyy_ prefix, or None if undated/invalid."""
+    match = DATE_PREFIX_RE.match(filename)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%d-%m-%Y")
+    except ValueError:
+        return None
 
 def logical_backup_name(filename):
     """Canonical name used to match older dated/legacy backups of the same file."""
@@ -167,8 +181,140 @@ def list_files_in_folder(service, folder_id):
             break
     return files
 
+def list_child_folders(service, folder_id):
+    """List immediate child folders under a Drive folder (paginated)."""
+    folders = []
+    page_token = None
+    query = (
+        f"'{folder_id}' in parents and trashed = false "
+        f"and mimeType = 'application/vnd.google-apps.folder'"
+    )
+    while True:
+        response = service.files().list(
+            q=query,
+            spaces="drive",
+            fields="nextPageToken, files(id, name)",
+            pageToken=page_token,
+            pageSize=1000,
+            **DRIVE_LIST_FLAGS,
+        ).execute()
+        folders.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+    return folders
+
+def delete_json_files_under(service, folder_id, path_label=""):
+    """Recursively delete leftover *.json files under live folders and _Archive."""
+    deleted = 0
+    for file in list_files_in_folder(service, folder_id):
+        if not file["name"].lower().endswith(".json"):
+            continue
+        location = f"{path_label}/{file['name']}" if path_label else file["name"]
+        print(f"   Deleting JSON leftover: {location}")
+        service.files().delete(fileId=file["id"], **DRIVE_FLAGS).execute()
+        deleted += 1
+
+    for child in list_child_folders(service, folder_id):
+        child_path = f"{path_label}/{child['name']}" if path_label else child["name"]
+        deleted += delete_json_files_under(service, child["id"], child_path)
+    return deleted
+
+def move_file_out_of_live(service, file_id, file_name, live_folder_id, archive_folder_id):
+    """
+    Ensure a file is no longer in the live folder and exists under _Archive.
+    Handles prior 'copy' bugs where the same file had both parents.
+    """
+    meta = service.files().get(
+        fileId=file_id,
+        fields="id, name, parents",
+        **DRIVE_FLAGS,
+    ).execute()
+    parents = set(meta.get("parents") or [])
+
+    if live_folder_id not in parents:
+        print(f"   Already out of live folder: {file_name}")
+        return
+
+    if archive_folder_id in parents:
+        # Already linked into archive — only unlink live (avoids duplicate listing).
+        print(f"   Removing live duplicate link: {file_name}")
+        updated = service.files().update(
+            fileId=file_id,
+            removeParents=live_folder_id,
+            fields="id, parents",
+            **DRIVE_FLAGS,
+        ).execute()
+    else:
+        print(f"   Moving to _Archive: {file_name}")
+        updated = service.files().update(
+            fileId=file_id,
+            addParents=archive_folder_id,
+            removeParents=live_folder_id,
+            fields="id, parents",
+            **DRIVE_FLAGS,
+        ).execute()
+
+    if live_folder_id in (updated.get("parents") or []):
+        raise RuntimeError(
+            f"Failed to remove '{file_name}' from the live folder "
+            f"(still has parent {live_folder_id})"
+        )
+
+def cleanup_live_folder(service, live_folder_id, archive_root_id, path_parts, keep_names=None):
+    """
+    Live folder policy:
+    - Files without dd-mm-yyyy_ prefix → move to _Archive
+    - Older dated versions of the same logical file → move to _Archive
+    - Keep only the newest dated file per logical name (plus any keep_names from this run)
+    Never leave the same file linked in both live and _Archive.
+    """
+    keep_names = set(keep_names or [])
+    folder_files = list_files_in_folder(service, live_folder_id)
+    if not folder_files:
+        return
+
+    groups = {}
+    for f in folder_files:
+        groups.setdefault(logical_backup_name(f["name"]), []).append(f)
+
+    archive_folder_id = None
+    for logical_name, versions in groups.items():
+        dated = []
+        undated = []
+        for f in versions:
+            backup_date = parse_backup_date(f["name"])
+            if backup_date is None:
+                undated.append(f)
+            else:
+                dated.append((backup_date, f))
+
+        keep_ids = {f["id"] for f in versions if f["name"] in keep_names}
+        if not keep_ids and dated:
+            dated.sort(key=lambda item: item[0], reverse=True)
+            keep_ids.add(dated[0][1]["id"])
+
+        to_archive = [f for f in undated if f["id"] not in keep_ids]
+        to_archive.extend(f for _, f in dated if f["id"] not in keep_ids)
+        if not to_archive:
+            continue
+
+        if archive_folder_id is None:
+            archive_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
+
+        for old_file in to_archive:
+            reason = "undated" if parse_backup_date(old_file["name"]) is None else "older version"
+            print(f"   Cleanup ({reason}): {old_file['name']}")
+            move_file_out_of_live(
+                service,
+                old_file["id"],
+                old_file["name"],
+                live_folder_id,
+                archive_folder_id,
+            )
+
 def handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts):
-    """Move older versions of the same file into _Archive, preserving folder structure."""
+    """Before upload: clear undated + older dated matches for this file from the live folder."""
     logical_name = logical_backup_name(filename)
     folder_files = list_files_in_folder(service, target_folder_id)
     older_files = [
@@ -178,31 +324,26 @@ def handle_existing_file_archiving(service, target_folder_id, filename, archive_
 
     print(
         f"   Archive check for '{logical_name}': "
-        f"{len(folder_files)} file(s) in folder, {len(older_files)} older version(s)"
+        f"{len(folder_files)} file(s) in folder, {len(older_files)} to replace"
     )
     if not older_files:
         return
 
-    archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
+    archive_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
     for old_file in older_files:
-        # Remove the live folder parent explicitly. Using an empty/missing parents
-        # field from list() only adds _Archive and leaves a copy behind.
-        print(f"   Archiving older version: {old_file['name']}")
-        updated = service.files().update(
-            fileId=old_file["id"],
-            addParents=archive_target_folder_id,
-            removeParents=target_folder_id,
-            fields="id, parents",
-            **DRIVE_FLAGS,
-        ).execute()
-        if target_folder_id in (updated.get("parents") or []):
-            raise RuntimeError(
-                f"Failed to move '{old_file['name']}' out of the live folder "
-                f"(still has parent {target_folder_id})"
-            )
+        move_file_out_of_live(
+            service,
+            old_file["id"],
+            old_file["name"],
+            target_folder_id,
+            archive_folder_id,
+        )
 
 def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_id, path_parts):
-    """Archive older versions, then upload the new dated backup file."""
+    """Archive older/undated versions, then upload the new dated backup file."""
+    if filename.lower().endswith(".json"):
+        raise RuntimeError(f"Refusing to upload JSON backup filename: {filename}")
+
     handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts)
 
     file_metadata = {
@@ -210,7 +351,8 @@ def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_
         "parents": [target_folder_id],
     }
 
-    media = MediaIoBaseUpload(io.BytesIO(content), mimetype="application/json")
+    # Use octet-stream so Drive does not classify/show these as JSON files.
+    media = MediaIoBaseUpload(io.BytesIO(content), mimetype="application/octet-stream")
     service.files().create(
         body=file_metadata,
         media_body=media,
@@ -255,10 +397,6 @@ def get_team_folders(team_id):
 
 def get_folder_subfolders(folder_id):
     return figma_get(f"https://api.figma.com/v2/folders/{folder_id}/folders").get("folders", [])
-
-# All backup timing uses GMT+8. The workflow cron is 0 12 * * * UTC (= 20:00 GMT+8).
-TZ_GMT8 = timezone(timedelta(hours=8))
-RECENT_HOURS = 24
 
 def get_folder_files(folder_id):
     return figma_get(
@@ -405,7 +543,10 @@ def download_figma_file(file_key):
     )
 
 def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive_root_id, path_parts, branch_name=None):
-    """Download Design/FigJam content and upload to Drive. Skip unsupported types."""
+    """Download Design/FigJam content and upload to Drive. Skip unsupported types.
+
+    Returns the uploaded filename, or None if skipped.
+    """
     label = display_name if not branch_name else f"{display_name} (branch {branch_name})"
     print(f"   Downloading file: {label}...")
 
@@ -413,7 +554,7 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
         file_content = download_figma_file(file_key)
     except Exception as e:
         print(f"   Skipping {label}: {e}")
-        return
+        return None
 
     try:
         editor_type = (json.loads(file_content.decode("utf-8")).get("editorType") or "").lower()
@@ -422,7 +563,7 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
 
     if editor_type not in SUPPORTED_EXTENSIONS:
         print(f"   Skipping {label}: unsupported type {editor_type or 'unknown'}")
-        return
+        return None
 
     filename = backup_filename(display_name, editor_type, branch_name)
     print(f"   Backing up as {filename} -> {'/'.join(path_parts)}...")
@@ -434,6 +575,7 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
         archive_root_id=archive_root_id,
         path_parts=path_parts,
     )
+    return filename
 
 def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts, cutoff):
     """Backup recently modified files in a Figma folder (and nested subfolders) to Drive."""
@@ -450,9 +592,10 @@ def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts
         print(f"   Error fetching files for folder {folder_name}: {e}")
         files = []
 
+    uploaded_names = []
     for file_key, name, branch_name in iter_folder_file_entries(files, cutoff=cutoff):
         try:
-            backup_figma_file(
+            uploaded = backup_figma_file(
                 service=service,
                 file_key=file_key,
                 display_name=name,
@@ -461,9 +604,20 @@ def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts
                 path_parts=current_path,
                 branch_name=branch_name,
             )
+            if uploaded:
+                uploaded_names.append(uploaded)
         except Exception as e:
             label = name if not branch_name else f"{name} (branch {branch_name})"
             print(f"   Failed to back up {label}: {e}")
+
+    # Always clean undated + older dated leftovers, even when nothing new was uploaded.
+    cleanup_live_folder(
+        service,
+        gdrive_folder_id,
+        archive_root_id,
+        current_path,
+        keep_names=uploaded_names,
+    )
 
     try:
         subfolders = get_folder_subfolders(folder_id)
@@ -496,6 +650,10 @@ def main():
     else:
         backup_root_id = get_or_create_gdrive_folder(service, "Figma Auto Backup", BASE_GDRIVE_FOLDER_ID)
     archive_root_id = get_or_create_gdrive_folder(service, "_Archive", backup_root_id)
+
+    print("Removing leftover .json files under live folders and _Archive...")
+    json_deleted = delete_json_files_under(service, backup_root_id)
+    print(f"Deleted {json_deleted} .json file(s).")
 
     for team_id in FIGMA_TEAM_IDS:
         print(f"Scanning Team ID: {team_id}...")
