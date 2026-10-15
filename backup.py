@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -10,6 +11,9 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
+
+# Large Figma downloads / Drive uploads can exceed default socket timeouts on Actions.
+socket.setdefaulttimeout(300)
 
 # Environment Variables (with .strip() to remove accidental newlines or spaces from GitHub Secrets)
 FIGMA_TOKEN = os.environ.get("FIGMA_TOKEN", "").strip()
@@ -370,6 +374,17 @@ def handle_existing_file_archiving(service, target_folder_id, filename, archive_
             archive_folder_id,
         )
 
+NETWORK_RETRY_ERRORS = (
+    TimeoutError,
+    socket.timeout,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
+
+def _retry_delay(attempt):
+    return min(2 ** attempt, 30)
+
 def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_id, path_parts):
     """Archive older/undated versions, then upload the new dated backup file."""
     if filename.lower().endswith(".json"):
@@ -382,16 +397,40 @@ def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_
         "parents": [target_folder_id],
     }
 
-    # Use octet-stream so Drive does not classify/show these as JSON files.
-    media = MediaIoBaseUpload(io.BytesIO(content), mimetype="application/octet-stream")
-    service.files().create(
-        body=file_metadata,
-        media_body=media,
-        fields="id",
-        **DRIVE_FLAGS,
-    ).execute()
+    last_error = None
+    for attempt in range(5):
+        try:
+            # Resumable upload is more reliable for large backups on GitHub Actions.
+            media = MediaIoBaseUpload(
+                io.BytesIO(content),
+                mimetype="application/octet-stream",
+                resumable=True,
+                chunksize=1024 * 1024,
+            )
+            request = service.files().create(
+                body=file_metadata,
+                media_body=media,
+                fields="id",
+                **DRIVE_FLAGS,
+            )
+            response = None
+            while response is None:
+                _, response = request.next_chunk()
+            print(f"   Successfully uploaded: {filename}")
+            return
+        except NETWORK_RETRY_ERRORS as e:
+            last_error = e
+        except HttpError as e:
+            if e.resp.status not in (429, 500, 502, 503, 504):
+                raise
+            last_error = e
+        print(
+            f"   Upload retry {attempt + 1}/5 for {filename} "
+            f"after {type(last_error).__name__}..."
+        )
+        time.sleep(_retry_delay(attempt))
 
-    print(f"   Successfully uploaded: {filename}")
+    raise last_error
 
 def _figma_response_detail(response):
     return response.text.strip() or response.reason
@@ -402,15 +441,31 @@ def _is_request_too_large(response):
     return "too large" in response.text.lower()
 
 def figma_request(url, params=None):
-    """GET a Figma API URL with basic 429 retry. Returns the Response."""
+    """GET a Figma API URL with timeout + 429/network retries."""
     headers = {"X-Figma-Token": FIGMA_TOKEN}
+    # (connect timeout, read timeout) — large files need a long read window.
+    timeout = (30, 300)
+    last_error = None
+
     for attempt in range(5):
-        response = requests.get(url, headers=headers, params=params, timeout=120)
-        if response.status_code != 429:
-            return response
-        retry_after = int(response.headers.get("Retry-After", "10"))
-        time.sleep(min(retry_after, 60) + attempt)
-    return response
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=timeout)
+            if response.status_code != 429:
+                return response
+            retry_after = int(response.headers.get("Retry-After", "10"))
+            time.sleep(min(retry_after, 60) + attempt)
+            continue
+        except NETWORK_RETRY_ERRORS as e:
+            last_error = e
+            print(
+                f"   Figma request retry {attempt + 1}/5 "
+                f"after {type(e).__name__}..."
+            )
+            time.sleep(_retry_delay(attempt))
+
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"Figma request failed after retries: {url}")
 
 def figma_get(url, params=None):
     """GET a Figma API URL; raise with response body on HTTP errors."""
@@ -583,30 +638,33 @@ def backup_figma_file(service, file_key, display_name, gdrive_folder_id, archive
 
     try:
         file_content = download_figma_file(file_key)
+
+        try:
+            editor_type = (json.loads(file_content.decode("utf-8")).get("editorType") or "").lower()
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            editor_type = ""
+
+        if editor_type not in SUPPORTED_EXTENSIONS:
+            print(f"   Skipping {label}: unsupported type {editor_type or 'unknown'}")
+            return None
+
+        filename = backup_filename(display_name, editor_type, branch_name)
+        print(f"   Backing up as {filename} -> {'/'.join(path_parts)}...")
+        upload_to_gdrive(
+            service=service,
+            filename=filename,
+            content=file_content,
+            target_folder_id=gdrive_folder_id,
+            archive_root_id=archive_root_id,
+            path_parts=path_parts,
+        )
+        return filename
+    except NETWORK_RETRY_ERRORS as e:
+        print(f"   Skipping {label}: network timeout/error after retries ({e})")
+        return None
     except Exception as e:
         print(f"   Skipping {label}: {e}")
         return None
-
-    try:
-        editor_type = (json.loads(file_content.decode("utf-8")).get("editorType") or "").lower()
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        editor_type = ""
-
-    if editor_type not in SUPPORTED_EXTENSIONS:
-        print(f"   Skipping {label}: unsupported type {editor_type or 'unknown'}")
-        return None
-
-    filename = backup_filename(display_name, editor_type, branch_name)
-    print(f"   Backing up as {filename} -> {'/'.join(path_parts)}...")
-    upload_to_gdrive(
-        service=service,
-        filename=filename,
-        content=file_content,
-        target_folder_id=gdrive_folder_id,
-        archive_root_id=archive_root_id,
-        path_parts=path_parts,
-    )
-    return filename
 
 def backup_folder(service, folder, parent_gdrive_id, archive_root_id, path_parts, cutoff):
     """Backup recently modified files in a Figma folder (and nested subfolders) to Drive."""
