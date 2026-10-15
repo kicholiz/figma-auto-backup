@@ -20,13 +20,13 @@ CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
 # Shared Drives / shared folders need these flags on every files.* call.
+# Do NOT set corpora=allDrives — it often returns incomplete results for parent queries.
 DRIVE_FLAGS = {
     "supportsAllDrives": True,
 }
 DRIVE_LIST_FLAGS = {
     **DRIVE_FLAGS,
     "includeItemsFromAllDrives": True,
-    "corpora": "allDrives",
 }
 
 def get_gdrive_service():
@@ -117,10 +117,24 @@ def get_or_create_gdrive_folder(service, folder_name, parent_id):
     return folder.get("id")
 
 DATE_PREFIX_RE = re.compile(r"^\d{2}-\d{2}-\d{4}_")
+# Normalize legacy API dump suffixes so they still archive against .fig/.jam uploads.
+LEGACY_SUFFIX_MAP = (
+    (".fig.json", ".fig"),
+    (".jam.json", ".jam"),
+)
 
 def strip_date_prefix(filename):
     """Remove leading dd-mm-yyyy_ so versions of the same Figma file can be matched."""
     return DATE_PREFIX_RE.sub("", filename, count=1)
+
+def logical_backup_name(filename):
+    """Canonical name used to match older dated/legacy backups of the same file."""
+    name = strip_date_prefix(filename)
+    lower = name.lower()
+    for legacy, modern in LEGACY_SUFFIX_MAP:
+        if lower.endswith(legacy):
+            return name[: -len(legacy)] + modern
+    return name
 
 def get_subpath_folder_id(service, root_folder_id, path_parts):
     """Traverse or create nested folders matching the given path parts."""
@@ -155,25 +169,37 @@ def list_files_in_folder(service, folder_id):
 
 def handle_existing_file_archiving(service, target_folder_id, filename, archive_root_id, path_parts):
     """Move older versions of the same file into _Archive, preserving folder structure."""
-    logical_name = strip_date_prefix(filename)
+    logical_name = logical_backup_name(filename)
+    folder_files = list_files_in_folder(service, target_folder_id)
     older_files = [
-        f for f in list_files_in_folder(service, target_folder_id)
-        if strip_date_prefix(f["name"]) == logical_name
+        f for f in folder_files
+        if logical_backup_name(f["name"]) == logical_name
     ]
+
+    print(
+        f"   Archive check for '{logical_name}': "
+        f"{len(folder_files)} file(s) in folder, {len(older_files)} older version(s)"
+    )
     if not older_files:
         return
 
     archive_target_folder_id = get_subpath_folder_id(service, archive_root_id, path_parts)
     for old_file in older_files:
-        previous_parents = ",".join(old_file.get("parents", []))
+        # Remove the live folder parent explicitly. Using an empty/missing parents
+        # field from list() only adds _Archive and leaves a copy behind.
         print(f"   Archiving older version: {old_file['name']}")
-        service.files().update(
+        updated = service.files().update(
             fileId=old_file["id"],
             addParents=archive_target_folder_id,
-            removeParents=previous_parents,
+            removeParents=target_folder_id,
             fields="id, parents",
             **DRIVE_FLAGS,
         ).execute()
+        if target_folder_id in (updated.get("parents") or []):
+            raise RuntimeError(
+                f"Failed to move '{old_file['name']}' out of the live folder "
+                f"(still has parent {target_folder_id})"
+            )
 
 def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_id, path_parts):
     """Archive older versions, then upload the new dated backup file."""
