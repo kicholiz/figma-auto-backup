@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 # Environment Variables (with .strip() to remove accidental newlines or spaces from GitHub Secrets)
@@ -204,20 +205,37 @@ def list_child_folders(service, folder_id):
             break
     return folders
 
-def delete_json_files_under(service, folder_id, path_label=""):
+def _is_not_found_error(error):
+    return isinstance(error, HttpError) and error.resp.status == 404
+
+def delete_json_files_under(service, folder_id, path_label="", seen_ids=None):
     """Recursively delete leftover *.json files under live folders and _Archive."""
+    if seen_ids is None:
+        seen_ids = set()
+
     deleted = 0
     for file in list_files_in_folder(service, folder_id):
         if not file["name"].lower().endswith(".json"):
             continue
+        file_id = file["id"]
+        if file_id in seen_ids:
+            continue
+        seen_ids.add(file_id)
+
         location = f"{path_label}/{file['name']}" if path_label else file["name"]
         print(f"   Deleting JSON leftover: {location}")
-        service.files().delete(fileId=file["id"], **DRIVE_FLAGS).execute()
-        deleted += 1
+        try:
+            service.files().delete(fileId=file_id, **DRIVE_FLAGS).execute()
+            deleted += 1
+        except HttpError as e:
+            if _is_not_found_error(e):
+                print(f"   Already gone (skipping): {location}")
+                continue
+            raise
 
     for child in list_child_folders(service, folder_id):
         child_path = f"{path_label}/{child['name']}" if path_label else child["name"]
-        deleted += delete_json_files_under(service, child["id"], child_path)
+        deleted += delete_json_files_under(service, child["id"], child_path, seen_ids)
     return deleted
 
 def move_file_out_of_live(service, file_id, file_name, live_folder_id, archive_folder_id):
@@ -225,35 +243,48 @@ def move_file_out_of_live(service, file_id, file_name, live_folder_id, archive_f
     Ensure a file is no longer in the live folder and exists under _Archive.
     Handles prior 'copy' bugs where the same file had both parents.
     """
-    meta = service.files().get(
-        fileId=file_id,
-        fields="id, name, parents",
-        **DRIVE_FLAGS,
-    ).execute()
+    try:
+        meta = service.files().get(
+            fileId=file_id,
+            fields="id, name, parents",
+            **DRIVE_FLAGS,
+        ).execute()
+    except HttpError as e:
+        if _is_not_found_error(e):
+            print(f"   Already gone (skipping move): {file_name}")
+            return
+        raise
+
     parents = set(meta.get("parents") or [])
 
     if live_folder_id not in parents:
         print(f"   Already out of live folder: {file_name}")
         return
 
-    if archive_folder_id in parents:
-        # Already linked into archive — only unlink live (avoids duplicate listing).
-        print(f"   Removing live duplicate link: {file_name}")
-        updated = service.files().update(
-            fileId=file_id,
-            removeParents=live_folder_id,
-            fields="id, parents",
-            **DRIVE_FLAGS,
-        ).execute()
-    else:
-        print(f"   Moving to _Archive: {file_name}")
-        updated = service.files().update(
-            fileId=file_id,
-            addParents=archive_folder_id,
-            removeParents=live_folder_id,
-            fields="id, parents",
-            **DRIVE_FLAGS,
-        ).execute()
+    try:
+        if archive_folder_id in parents:
+            # Already linked into archive — only unlink live (avoids duplicate listing).
+            print(f"   Removing live duplicate link: {file_name}")
+            updated = service.files().update(
+                fileId=file_id,
+                removeParents=live_folder_id,
+                fields="id, parents",
+                **DRIVE_FLAGS,
+            ).execute()
+        else:
+            print(f"   Moving to _Archive: {file_name}")
+            updated = service.files().update(
+                fileId=file_id,
+                addParents=archive_folder_id,
+                removeParents=live_folder_id,
+                fields="id, parents",
+                **DRIVE_FLAGS,
+            ).execute()
+    except HttpError as e:
+        if _is_not_found_error(e):
+            print(f"   Already gone during move (skipping): {file_name}")
+            return
+        raise
 
     if live_folder_id in (updated.get("parents") or []):
         raise RuntimeError(
