@@ -13,7 +13,8 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 # Large Figma downloads / Drive uploads can exceed default socket timeouts on Actions.
-socket.setdefaulttimeout(300)
+# Increased from 300s (5min) to 600s (10min) to handle large files/operations.
+socket.setdefaulttimeout(600)
 
 # Environment Variables (with .strip() to remove accidental newlines or spaces from GitHub Secrets)
 FIGMA_TOKEN = os.environ.get("FIGMA_TOKEN", "").strip()
@@ -428,6 +429,7 @@ def upload_to_gdrive(service, filename, content, target_folder_id, archive_root_
             f"   Upload retry {attempt + 1}/5 for {filename} "
             f"after {type(last_error).__name__}..."
         )
+        # Retry delay: exponential backoff starting from 2s, max 30s
         time.sleep(_retry_delay(attempt))
 
     raise last_error
@@ -444,7 +446,8 @@ def figma_request(url, params=None):
     """GET a Figma API URL with timeout + 429/network retries."""
     headers = {"X-Figma-Token": FIGMA_TOKEN}
     # (connect timeout, read timeout) — large files need a long read window.
-    timeout = (30, 300)
+    # Increased from 300s (5min) to 600s (10min) to handle large file downloads.
+    timeout = (30, 600)
     last_error = None
 
     for attempt in range(5):

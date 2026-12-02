@@ -1,6 +1,10 @@
 name: Figma Nightly Backup to Google Drive
 
 on:
+  # Maximum runtime: 720 minutes (12 hours) to prevent cancellation mid-run
+  # Remove the 'timeout-minutes' key to use the default (6 hours)
+  timeout-minutes: 720
+  
   schedule:
     # 20:00 GMT+8. GitHub Actions cron is UTC-only, so this is 12:00 UTC.
     - cron: '0 12 * * *'
