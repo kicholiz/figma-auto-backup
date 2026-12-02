@@ -1,17 +1,15 @@
 name: Figma Nightly Backup to Google Drive
-# Maximum runtime: 720 minutes (12 hours) to prevent cancellation mid-run
-# Remove this line to use the default (6 hours)
-timeout-minutes: 720
 
 on:
+  # 20:00 GMT+8. GitHub Actions cron is UTC-only, so this is 12:00 UTC.
   schedule:
-    # 20:00 GMT+8. GitHub Actions cron is UTC-only, so this is 12:00 UTC.
     - cron: '0 12 * * *'
   workflow_dispatch: # Allows you to trigger it manually from GitHub
 
 jobs:
   backup:
     runs-on: ubuntu-latest
+    timeout-minutes: 720 # 12 hours max to prevent cancellation mid-run
 
     steps:
     - name: Checkout code
